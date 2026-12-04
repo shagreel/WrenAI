@@ -5,6 +5,7 @@ use crate::mdl::{manifest::Model, WrenMDL};
 use crate::mdl::{Dataset, SessionStateRef};
 use datafusion::arrow::datatypes::{
     DataType, Field, IntervalUnit, Schema, SchemaBuilder, SchemaRef, TimeUnit,
+    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION,
 };
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -106,6 +107,59 @@ pub fn try_map_data_type(data_type: &str) -> Result<DataType> {
     }))
 }
 
+/// Map a type written with parameters, such as `decimal(7, 2)`, `varchar(255)` or
+/// `timestamp(3) with time zone`. A decimal keeps its precision and scale; a length or a
+/// fractional-seconds precision doesn't change the Arrow type, so the type without it is mapped.
+/// Returns `None` for a type without parameters, or one whose parameters aren't handled here.
+fn map_parameterized_type(lower_data_type: &str) -> Result<Option<DataType>> {
+    let Some((base, rest)) = lower_data_type.split_once('(') else {
+        return Ok(None);
+    };
+    let Some((params, suffix)) = rest.split_once(')') else {
+        return Ok(None);
+    };
+    let base = base.trim();
+    match base {
+        "decimal" | "numeric" | "bignumeric" if suffix.trim().is_empty() => {
+            decimal_type(params).map(Some)
+        }
+        "varchar" | "char" | "bpchar" | "text" | "string" | "binary" | "varbinary"
+        | "bytes"
+            if suffix.trim().is_empty() =>
+        {
+            map_data_type(base).map(Some)
+        }
+        "timestamp" | "datetime" | "timestamptz" | "time" | "datetime64" => {
+            map_data_type(&format!("{base}{suffix}")).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The decimal type for `precision[, scale]`: `Decimal128` up to its maximum precision, then
+/// `Decimal256`.
+fn decimal_type(params: &str) -> Result<DataType> {
+    let parsed = params
+        .split(',')
+        .map(|p| p.trim().parse::<u8>())
+        .collect::<std::result::Result<Vec<_>, _>>();
+    let (precision, scale) = match parsed.as_deref() {
+        Ok([precision]) => (*precision, 0),
+        Ok([precision, scale]) => (*precision, *scale),
+        _ => return plan_err!("invalid decimal parameters: ({params})"),
+    };
+    if precision == 0 || scale > precision {
+        return plan_err!("invalid decimal precision and scale: ({params})");
+    }
+    if precision <= DECIMAL128_MAX_PRECISION {
+        Ok(DataType::Decimal128(precision, scale as i8))
+    } else if precision <= DECIMAL256_MAX_PRECISION {
+        Ok(DataType::Decimal256(precision, scale as i8))
+    } else {
+        plan_err!("decimal precision {precision} is above {DECIMAL256_MAX_PRECISION}")
+    }
+}
+
 pub fn map_data_type(data_type: &str) -> Result<DataType> {
     let lower = data_type.to_lowercase();
     let lower_data_type = lower.as_str();
@@ -117,6 +171,9 @@ pub fn map_data_type(data_type: &str) -> Result<DataType> {
     }
     if lower_data_type.starts_with("struct") {
         return create_struct_type(lower_data_type);
+    }
+    if let Some(data_type) = map_parameterized_type(lower_data_type)? {
+        return Ok(data_type);
     }
     let result = match lower_data_type {
         // Wren Definition Types
@@ -507,6 +564,20 @@ mod test {
             ("inet", DataType::Utf8),
             ("unknown", DataType::Utf8),
             ("bignumeric", DataType::Decimal128(38, 10)),
+            ("decimal(7, 2)", DataType::Decimal128(7, 2)),
+            ("numeric(3,1)", DataType::Decimal128(3, 1)),
+            ("decimal(10)", DataType::Decimal128(10, 0)),
+            ("bignumeric(60, 4)", DataType::Decimal256(60, 4)),
+            ("decimal(2, 5)", DataType::Utf8),
+            ("varchar(255)", DataType::Utf8),
+            (
+                "timestamp(3)",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+            ),
+            (
+                "timestamp(6) with time zone",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            ),
             ("bytes", DataType::Binary),
             ("datetime", DataType::Timestamp(TimeUnit::Nanosecond, None)),
             ("float64", DataType::Float64),
@@ -529,6 +600,12 @@ mod test {
             let result = try_map_data_type(&data_type.to_uppercase())?;
             assert_eq!(result, expected);
         }
+
+        // Arrow's own names still parse, keeping their parameters.
+        assert_eq!(
+            try_map_data_type("Decimal128(7, 2)")?,
+            DataType::Decimal128(7, 2)
+        );
 
         let _ = try_map_data_type("array").map_err(|e| {
             assert_eq!(
